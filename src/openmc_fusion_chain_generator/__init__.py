@@ -6,6 +6,7 @@ from .generator import (
     check_neutron_data,
     check_reaction_data,
     find_daughter_closure,
+    find_nuclides_without_data,
     read_material_nuclides,
     read_neutron_library,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "check_neutron_data",
     "check_reaction_data",
     "find_daughter_closure",
+    "find_nuclides_without_data",
     "main",
     "read_material_nuclides",
     "read_neutron_library",

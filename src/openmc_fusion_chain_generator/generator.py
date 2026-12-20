@@ -189,6 +189,23 @@ def check_neutron_data(
         raise RuntimeError("\n".join(message))
 
 
+def find_nuclides_without_data(
+    names: set[str], cross_sections_file: Path
+) -> set[str]:
+    """Return the names that lack a usable neutron data file in the library.
+
+    A nuclide counts as lacking data if it is absent from the library index or
+    if its indexed file does not exist.
+    """
+
+    library = read_neutron_library(cross_sections_file)
+    return {
+        name
+        for name in names
+        if name not in library or not library[name].is_file()
+    }
+
+
 def check_reaction_data(
     cross_sections_file: Path,
     required_reactions: dict[str, int] | None = None,
@@ -281,6 +298,7 @@ def build_chain(
     output_file: Path,
     include_all_nuclides: bool = False,
     check_reactions: bool = True,
+    prune_missing_data: bool = False,
 ) -> None:
     """Build and export a fusion-breeder depletion chain.
 
@@ -289,6 +307,14 @@ def build_chain(
 
     If ``check_reactions`` is true (the default), the neutron library must
     contain Li6 MT=105 and Li7 MT=205, otherwise ``RuntimeError`` is raised.
+
+    If ``prune_missing_data`` is true, nuclides that are not in the materials
+    file (decay daughters and reaction targets pulled in by the closure) and
+    that lack neutron data have their neutron reactions removed instead of
+    aborting the build. They stay in the chain as decay-only nuclides, and
+    nuclides that were reachable only through the removed reactions are
+    dropped. Nuclides listed in the materials file, Li6 and Li7 are never
+    pruned, since the simulation itself needs their data.
     """
 
     material_nuclides = read_material_nuclides(materials_file, cross_sections_file)
@@ -318,6 +344,31 @@ def build_chain(
         seeds = DEFAULT_KEEP | material_nuclides
     keep = find_daughter_closure(base, seeds)
 
+    if prune_missing_data:
+        protected = material_nuclides | set(BREEDER_REACTION_MTS)
+        with_reactions = {
+            name for name in keep if name in base and base[name].reactions
+        }
+        to_prune = (
+            find_nuclides_without_data(with_reactions, cross_sections_file)
+            - protected
+        )
+        if to_prune:
+            # ``base`` is only the in-memory copy; the input file is untouched.
+            for name in to_prune:
+                base[name].reactions = []
+            # Removing reactions can only shrink the closure, so a single
+            # recomputation is enough.
+            keep = find_daughter_closure(base, seeds)
+            pruned = sorted(to_prune & keep)
+            shown = ", ".join(pruned[:20])
+            if len(pruned) > 20:
+                shown += f", ... and {len(pruned) - 20} more"
+            print(
+                f"Pruned neutron reactions from {len(pruned)} nuclides "
+                f"without neutron data: {shown}"
+            )
+
     missing = sorted(name for name in keep if name not in base)
     if missing:
         from_materials = sorted(set(missing) & material_nuclides)
@@ -342,11 +393,21 @@ def build_chain(
     neutron_nuclides = {
         name for name in keep if chain[name].reactions
     }
-    check_neutron_data(
-        material_nuclides,
-        cross_sections_file,
-        required_nuclides=neutron_nuclides,
-    )
+    try:
+        check_neutron_data(
+            material_nuclides,
+            cross_sections_file,
+            required_nuclides=neutron_nuclides,
+        )
+    except RuntimeError as error:
+        if prune_missing_data:
+            raise
+        raise RuntimeError(
+            f"{error}\nIf the missing nuclides are only decay daughters or "
+            "reaction targets (not in your materials file), use "
+            "prune_missing_data=True / --prune-missing-data to drop their "
+            "reactions instead of failing."
+        ) from error
     if check_reactions:
         check_reaction_data(cross_sections_file)
 
@@ -405,6 +466,15 @@ def main() -> None:
             "Do not require Li6 MT=105 and Li7 MT=205 in the neutron library"
         ),
     )
+    parser.add_argument(
+        "--prune-missing-data",
+        action="store_true",
+        help=(
+            "Drop the neutron reactions of daughter/target nuclides that lack "
+            "neutron data instead of failing. Nuclides in the materials file "
+            "are never pruned."
+        ),
+    )
     args = parser.parse_args()
 
     cross_sections = args.cross_sections
@@ -433,6 +503,7 @@ def main() -> None:
             args.output,
             include_all_nuclides=args.include_all_nuclides,
             check_reactions=not args.skip_reaction_check,
+            prune_missing_data=args.prune_missing_data,
         )
     except RuntimeError as error:
         parser.error(str(error))
