@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openmc-fusion-chain-generator"
-version = "0.1.0"
+version = "0.1.1"
 description = "Generate reduced OpenMC depletion chains for fusion breeder materials"
 readme = "README.md"
 requires-python = ">=3.10"
