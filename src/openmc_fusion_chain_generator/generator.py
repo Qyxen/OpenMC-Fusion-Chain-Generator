@@ -24,6 +24,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import h5py
 from openmc import Element
 from openmc.deplete import Chain
 from openmc.deplete.chain import REACTIONS, ReactionInfo
@@ -50,6 +51,12 @@ DEFAULT_KEEP = {
 # Nuclides that must exist in the base chain because build_chain attaches the
 # breeder reactions to them (Li6, Li7) or reports on them (H3).
 REQUIRED_BASE_NUCLIDES = ("Li6", "Li7", "H3")
+
+# Neutron-data reactions that the breeder paths added by build_chain rely on.
+# If the library lacks them, OpenMC tallies a zero rate and the chain silently
+# produces no tritium.
+BREEDER_REACTION_MTS = {"Li6": 105, "Li7": 205}
+REACTION_LABELS = {105: "(n,t)", 205: "(n,Xt)"}
 
 
 def _xml_value(element: ET.Element, key: str) -> str | None:
@@ -182,6 +189,57 @@ def check_neutron_data(
         raise RuntimeError("\n".join(message))
 
 
+def check_reaction_data(
+    cross_sections_file: Path,
+    required_reactions: dict[str, int] | None = None,
+) -> None:
+    """Fail if the neutron library lacks the breeder reactions.
+
+    Opens the HDF5 file of each nuclide in ``required_reactions`` (default:
+    Li6 MT=105 and Li7 MT=205) and checks that the reaction is present.
+    """
+
+    if required_reactions is None:
+        required_reactions = BREEDER_REACTION_MTS
+
+    library = read_neutron_library(cross_sections_file)
+    problems = []
+
+    for name, mt in sorted(required_reactions.items()):
+        label = REACTION_LABELS.get(mt, "")
+        path = library.get(name)
+        if path is None:
+            problems.append(f"  - {name}: not in the neutron library index")
+            continue
+
+        try:
+            with h5py.File(path, "r") as handle:
+                # OpenMC data files hold one top-level group per nuclide.
+                group = next(iter(handle.values()), None)
+                reactions = group.get("reactions") if group is not None else None
+                found = reactions is not None and f"reaction_{mt:03d}" in reactions
+        except OSError as error:
+            problems.append(
+                f"  - {name}: {path} could not be read as HDF5 ({error})"
+            )
+            continue
+
+        if not found:
+            problems.append(
+                f"  - {name}: MT={mt} {label} not found in {path}"
+            )
+
+    if problems:
+        raise RuntimeError(
+            f"Breeder reaction check failed for {cross_sections_file}.\n"
+            "The generated chain would produce no tritium from these "
+            "nuclides because the library lacks the reaction:\n"
+            + "\n".join(problems)
+            + "\nUse a library that provides them, or skip this check "
+            "(--skip-reaction-check / check_reactions=False)."
+        )
+
+
 def find_daughter_closure(base: Chain, seed_nuclides: set[str]) -> set[str]:
     """Find all nuclides reachable through decay and reaction paths."""
 
@@ -222,11 +280,15 @@ def build_chain(
     cross_sections_file: Path,
     output_file: Path,
     include_all_nuclides: bool = False,
+    check_reactions: bool = True,
 ) -> None:
     """Build and export a fusion-breeder depletion chain.
 
     If ``include_all_nuclides`` is true, every nuclide in the base chain is
     retained, regardless of which nuclides appear in ``materials.xml``.
+
+    If ``check_reactions`` is true (the default), the neutron library must
+    contain Li6 MT=105 and Li7 MT=205, otherwise ``RuntimeError`` is raised.
     """
 
     material_nuclides = read_material_nuclides(materials_file, cross_sections_file)
@@ -285,6 +347,8 @@ def build_chain(
         cross_sections_file,
         required_nuclides=neutron_nuclides,
     )
+    if check_reactions:
+        check_reaction_data(cross_sections_file)
 
     chain.validate(strict=True)
     chain.export_to_xml(str(output_file))
@@ -334,6 +398,13 @@ def main() -> None:
         action="store_true",
         help="Include every nuclide in the base depletion chain",
     )
+    parser.add_argument(
+        "--skip-reaction-check",
+        action="store_true",
+        help=(
+            "Do not require Li6 MT=105 and Li7 MT=205 in the neutron library"
+        ),
+    )
     args = parser.parse_args()
 
     cross_sections = args.cross_sections
@@ -361,6 +432,7 @@ def main() -> None:
             cross_sections,
             args.output,
             include_all_nuclides=args.include_all_nuclides,
+            check_reactions=not args.skip_reaction_check,
         )
     except RuntimeError as error:
         parser.error(str(error))
