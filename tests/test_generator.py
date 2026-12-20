@@ -9,6 +9,7 @@ from openmc_fusion_chain_generator import (
     check_neutron_data,
     check_reaction_data,
     find_daughter_closure,
+    find_nuclides_without_data,
     read_material_nuclides,
 )
 from openmc.deplete import Chain
@@ -311,6 +312,93 @@ class GeneratorTests(unittest.TestCase):
                 cross_sections,
                 root / "out.xml",
                 check_reactions=False,
+            )
+
+    def _write_pruning_case(self, root, material_nuclide):
+        """Chain where Po209 -> Tl205 and Tl205 has (n,gamma) -> Tl206.
+
+        The library has Li6/Li7 data only, so Tl205 lacks neutron data.
+        """
+
+        materials = root / "materials.xml"
+        base = root / "base_chain.xml"
+        materials.write_text(
+            '<materials><material id="1">'
+            f'<nuclide name="{material_nuclide}" ao="1.0"/>'
+            '</material></materials>\n'
+        )
+        base.write_text(
+            BASE_CHAIN.replace(
+                '<nuclide name="Tl205" reactions="0"/>',
+                '<nuclide name="Tl205" reactions="1">'
+                '<reaction type="(n,gamma)" Q="0.0" target="Tl206"/>'
+                '</nuclide>\n'
+                '  <nuclide name="Tl206" reactions="0"/>',
+            )
+        )
+        cross_sections = write_breeder_library(root, [105], [205])
+        return base, materials, cross_sections
+
+    def test_missing_daughter_data_fails_without_pruning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = self._write_pruning_case(
+                root, "Po209"
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "Tl205") as context:
+                build_chain(base, materials, cross_sections, root / "out.xml")
+            self.assertIn("--prune-missing-data", str(context.exception))
+
+    def test_pruning_drops_reactions_of_daughters_without_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = self._write_pruning_case(
+                root, "Po209"
+            )
+            output = root / "out.xml"
+
+            build_chain(
+                base,
+                materials,
+                cross_sections,
+                output,
+                prune_missing_data=True,
+            )
+
+            chain = Chain.from_xml(str(output))
+            self.assertIn("Tl205", chain)
+            self.assertEqual(chain["Tl205"].reactions, [])
+            # Tl206 was reachable only through the pruned reaction.
+            self.assertNotIn("Tl206", chain)
+            # The breeder reactions are untouched.
+            self.assertTrue(
+                any(rx.type == "(n,Xt)" for rx in chain["Li7"].reactions)
+            )
+
+    def test_pruning_never_drops_material_nuclides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = self._write_pruning_case(
+                root, "Tl205"
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "Tl205"):
+                build_chain(
+                    base,
+                    materials,
+                    cross_sections,
+                    root / "out.xml",
+                    prune_missing_data=True,
+                )
+
+    def test_find_nuclides_without_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cross_sections = write_breeder_library(Path(directory), [105], [205])
+
+            self.assertEqual(
+                find_nuclides_without_data({"Li6", "Tl205"}, cross_sections),
+                {"Tl205"},
             )
 
 

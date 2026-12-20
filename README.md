@@ -109,7 +109,35 @@ HDF5 files directly (via `h5py`, installed with OpenMC). To bypass it, pass
 `check_reactions=False` in Python or `--skip-reaction-check` on the command
 line. The check is also available on its own as `check_reaction_data`.
 
-The equivalent command-line option is:
+### Libraries with incomplete neutron data
+
+Because the chain includes the complete daughter closure, it often contains
+nuclides (short-lived daughters, activation products) that the selected neutron
+library has no data for, and the build stops with an error. If the missing
+nuclides are only decay daughters or reaction targets, and not nuclides in your
+materials, you can prune instead:
+
+```python
+build_chain(
+    base_file=Path("chain_endfb81_fast.xml"),
+    materials_file=Path("materials.xml"),
+    cross_sections_file=Path("cross_sections.xml"),
+    output_file=Path("chain_fusion_breeder.xml"),
+    prune_missing_data=True,   # CLI: --prune-missing-data
+)
+```
+
+Nuclides without neutron data keep their decay modes but lose their neutron
+reactions, so they can still be produced and decay but are not transmuted
+further. Nuclides that were reachable only through the removed reactions are
+dropped from the chain. The pruned nuclides are listed when the chain is
+written. Nuclides in your materials file, Li-6 and Li-7 are never pruned: if
+they lack data the build still fails, because the transport calculation needs
+them. Pruning ignores a reaction path for a nuclide that has no data, so the
+resulting inventory omits those paths, which is usually small for
+short-lived daughters but worth checking for your case.
+
+The command-line equivalent of `build_chain` is:
 
 ```bash
 openmc-fusion-chain-generator \
