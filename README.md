@@ -9,6 +9,8 @@ The generated chain includes:
 
 - Li-6 `(n,t)` production of H-3
 - Li-7 MT=205 `(n,Xt)` tritium production
+- He-3 `(n,p)` (MT=103), which regenerates H-3 from the He-3 that tritium
+  decay produces
 - H-3 beta-minus decay to He-3
 - All nuclides found in the supplied materials file and their complete
   decay/reaction daughter closure. Both `<nuclide>` and `<element>` entries
@@ -102,9 +104,10 @@ with the missing nuclide or data-file paths when the selected library is
 incomplete.
 
 It also checks that the neutron library actually contains the reactions the
-breeder paths depend on: Li-6 MT=105 `(n,t)` and Li-7 MT=205 `(n,Xt)`. If either
-is absent, OpenMC would tally a zero rate and the chain would silently produce
-no tritium, so `build_chain` raises `RuntimeError` instead. The check reads the
+breeder paths depend on: Li-6 MT=105 `(n,t)`, Li-7 MT=205 `(n,Xt)` and He-3
+MT=103 `(n,p)`. If any is absent, OpenMC would tally a zero rate for it and the
+chain would silently miss that reaction, so `build_chain` raises `RuntimeError`
+instead. The check reads the
 HDF5 files directly (via `h5py`, installed with OpenMC). To bypass it, pass
 `check_reactions=False` in Python or `--skip-reaction-check` on the command
 line. The check is also available on its own as `check_reaction_data`.
@@ -133,7 +136,7 @@ further. Nuclides that were reachable only through the removed reactions are
 dropped from the chain. The pruned nuclides are listed when the chain is
 written. Nuclides in your materials file, Li-6 and Li-7 are never pruned: if
 they lack data the build still fails, because the transport calculation needs
-them. Pruning ignores a reaction path for a nuclide that has no data, so the
+them. He-3 can be pruned (the He-3 `(n,p)` reaction is then omitted). Pruning ignores a reaction path for a nuclide that has no data, so the
 resulting inventory omits those paths, which is usually small for
 short-lived daughters but worth checking for your case.
 

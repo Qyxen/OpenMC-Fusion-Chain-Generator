@@ -24,6 +24,7 @@ BASE_CHAIN = """<?xml version="1.0"?>
   <nuclide name="He3" reactions="0"/>
   <nuclide name="He4" reactions="0"/>
   <nuclide name="He6" reactions="0"/>
+  <nuclide name="H1" reactions="0"/>
   <nuclide name="Li6" reactions="0"/>
   <nuclide name="Li7" reactions="0"/>
   <nuclide name="Li8" reactions="0"/>
@@ -44,18 +45,23 @@ def write_neutron_file(path, nuclide, mts):
             reactions.create_group(f"reaction_{mt:03d}")
 
 
-def write_breeder_library(root, li6_mts, li7_mts):
-    """Write Li6/Li7 data files plus a cross_sections.xml indexing them."""
+def write_breeder_library(root, li6_mts, li7_mts, he3_mts=(103,)):
+    """Write Li6/Li7/He3 data files plus a cross_sections.xml indexing them.
+
+    Pass ``he3_mts=None`` to leave He3 out of the library entirely.
+    """
 
     write_neutron_file(root / "Li6.h5", "Li6", li6_mts)
     write_neutron_file(root / "Li7.h5", "Li7", li7_mts)
-    cross_sections = root / "cross_sections.xml"
-    cross_sections.write_text(
-        '<cross_sections>'
+    entries = (
         '<library type="neutron" materials="Li6" path="Li6.h5"/>'
         '<library type="neutron" materials="Li7" path="Li7.h5"/>'
-        '</cross_sections>\n'
     )
+    if he3_mts is not None:
+        write_neutron_file(root / "He3.h5", "He3", he3_mts)
+        entries += '<library type="neutron" materials="He3" path="He3.h5"/>'
+    cross_sections = root / "cross_sections.xml"
+    cross_sections.write_text(f"<cross_sections>{entries}</cross_sections>\n")
     return cross_sections
 
 
@@ -83,11 +89,13 @@ class GeneratorTests(unittest.TestCase):
             write_neutron_file(root / "Li6.h5", "Li6", [105])
             write_neutron_file(root / "Li7.h5", "Li7", [205])
             write_neutron_file(root / "Be9.h5", "Be9", [])
+            write_neutron_file(root / "He3.h5", "He3", [103])
             cross_sections.write_text(
                 """<cross_sections>
   <library type="neutron" materials="Li6" path="Li6.h5"/>
   <library type="neutron" materials="Li7" path="Li7.h5"/>
   <library type="neutron" materials="Be9" path="Be9.h5"/>
+  <library type="neutron" materials="He3" path="He3.h5"/>
 </cross_sections>\n"""
             )
 
@@ -100,6 +108,7 @@ class GeneratorTests(unittest.TestCase):
             result = output.read_text()
             self.assertIn('type="(n,t)"', result)
             self.assertIn('type="(n,Xt)"', result)
+            self.assertIn('type="(n,p)"', result)
             self.assertIn('target="He3"', result)
 
     def test_daughter_closure_includes_decay_daughters(self):
@@ -127,14 +136,7 @@ class GeneratorTests(unittest.TestCase):
                 '</material></materials>\n'
             )
             base.write_text(BASE_CHAIN)
-            write_neutron_file(root / "Li6.h5", "Li6", [105])
-            write_neutron_file(root / "Li7.h5", "Li7", [205])
-            cross_sections.write_text(
-                '<cross_sections>'
-                '<library type="neutron" materials="Li6" path="Li6.h5"/>'
-                '<library type="neutron" materials="Li7" path="Li7.h5"/>'
-                '</cross_sections>\n'
-            )
+            write_breeder_library(root, [105], [205])
 
             build_chain(
                 base,
@@ -278,6 +280,67 @@ class GeneratorTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "Li6.*105"):
                 check_reaction_data(cross_sections)
+
+    def test_reaction_check_fails_without_he3_mt103(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cross_sections = write_breeder_library(
+                Path(directory), [105], [205], he3_mts=[16]
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "He3.*103"):
+                check_reaction_data(cross_sections)
+
+    def test_he3_n_p_reaction_added_to_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = root / "materials.xml"
+            base = root / "base_chain.xml"
+            output = root / "out.xml"
+            materials.write_text(
+                '<materials><material id="1">'
+                '<nuclide name="Li6" ao="1.0"/>'
+                '</material></materials>\n'
+            )
+            base.write_text(BASE_CHAIN)
+            cross_sections = write_breeder_library(root, [105], [205])
+
+            build_chain(base, materials, cross_sections, output)
+
+            chain = Chain.from_xml(str(output))
+            reaction = next(
+                rx for rx in chain["He3"].reactions if rx.type == "(n,p)"
+            )
+            self.assertEqual(reaction.target, "H3")
+            self.assertIn("H1", chain)
+
+    def test_he3_without_data_fails_then_prunes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = root / "materials.xml"
+            base = root / "base_chain.xml"
+            output = root / "out.xml"
+            materials.write_text(
+                '<materials><material id="1">'
+                '<nuclide name="Li6" ao="1.0"/>'
+                '</material></materials>\n'
+            )
+            base.write_text(BASE_CHAIN)
+            cross_sections = write_breeder_library(
+                root, [105], [205], he3_mts=None
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "He3"):
+                build_chain(base, materials, cross_sections, output)
+
+            build_chain(
+                base,
+                materials,
+                cross_sections,
+                output,
+                prune_missing_data=True,
+            )
+            chain = Chain.from_xml(str(output))
+            self.assertEqual(chain["He3"].reactions, [])
 
     def test_reaction_check_fails_for_non_hdf5_file(self):
         with tempfile.TemporaryDirectory() as directory:

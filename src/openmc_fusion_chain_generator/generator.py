@@ -7,6 +7,7 @@ stock chain and adds:
 
     Li-6(n,t)He-4 + H-3       (MT=105)
     Li-7(n,Xt) + H-3          (MT=205, inclusive channel)
+    He-3(n,p)H-3              (MT=103)
     H-3 beta-minus decay to He-3
 
 The custom ``(n,Xt)`` reaction is registered with OpenMC at runtime because
@@ -49,14 +50,18 @@ DEFAULT_KEEP = {
 }
 
 # Nuclides that must exist in the base chain because build_chain attaches the
-# breeder reactions to them (Li6, Li7) or reports on them (H3).
-REQUIRED_BASE_NUCLIDES = ("Li6", "Li7", "H3")
+# breeder reactions to them (Li6, Li7, He3) or reports on them (H3).
+REQUIRED_BASE_NUCLIDES = ("Li6", "Li7", "H3", "He3")
+
+# Nuclides whose neutron reactions are never pruned: Li6 and Li7 drive the
+# tritium breeding, so the build must fail rather than lose them.
+NEVER_PRUNED = frozenset({"Li6", "Li7"})
 
 # Neutron-data reactions that the breeder paths added by build_chain rely on.
 # If the library lacks them, OpenMC tallies a zero rate and the chain silently
-# produces no tritium.
-BREEDER_REACTION_MTS = {"Li6": 105, "Li7": 205}
-REACTION_LABELS = {105: "(n,t)", 205: "(n,Xt)"}
+# produces no tritium (or, for He3(n,p), no tritium regeneration).
+BREEDER_REACTION_MTS = {"Li6": 105, "Li7": 205, "He3": 103}
+REACTION_LABELS = {103: "(n,p)", 105: "(n,t)", 205: "(n,Xt)"}
 
 
 def _xml_value(element: ET.Element, key: str) -> str | None:
@@ -213,7 +218,8 @@ def check_reaction_data(
     """Fail if the neutron library lacks the breeder reactions.
 
     Opens the HDF5 file of each nuclide in ``required_reactions`` (default:
-    Li6 MT=105 and Li7 MT=205) and checks that the reaction is present.
+    Li6 MT=105, Li7 MT=205 and He3 MT=103) and checks that the reaction is
+    present.
     """
 
     if required_reactions is None:
@@ -306,7 +312,8 @@ def build_chain(
     retained, regardless of which nuclides appear in ``materials.xml``.
 
     If ``check_reactions`` is true (the default), the neutron library must
-    contain Li6 MT=105 and Li7 MT=205, otherwise ``RuntimeError`` is raised.
+    contain Li6 MT=105, Li7 MT=205 and He3 MT=103 (He3 is skipped if its
+    reactions were pruned), otherwise ``RuntimeError`` is raised.
 
     If ``prune_missing_data`` is true, nuclides that are not in the materials
     file (decay daughters and reaction targets pulled in by the closure) and
@@ -314,7 +321,8 @@ def build_chain(
     aborting the build. They stay in the chain as decay-only nuclides, and
     nuclides that were reachable only through the removed reactions are
     dropped. Nuclides listed in the materials file, Li6 and Li7 are never
-    pruned, since the simulation itself needs their data.
+    pruned, since the simulation itself needs their data. He3 can be pruned,
+    in which case the He3(n,p)H3 reaction is omitted.
     """
 
     material_nuclides = read_material_nuclides(materials_file, cross_sections_file)
@@ -337,6 +345,10 @@ def build_chain(
         base["Li6"].add_reaction("(n,t)", "He4", 4.783388e6, 1.0)
     if not any(rx.type == "(n,Xt)" for rx in base["Li7"].reactions):
         base["Li7"].add_reaction("(n,Xt)", None, 0.0, 1.0)
+    # He-3 from tritium decay is a strong neutron absorber and, through
+    # He3(n,p)H3 (Q ~ 0.764 MeV), regenerates tritium.
+    if not any(rx.type == "(n,p)" for rx in base["He3"].reactions):
+        base["He3"].add_reaction("(n,p)", "H3", 7.638e5, 1.0)
 
     if include_all_nuclides:
         seeds = set(base.nuclide_dict) | DEFAULT_KEEP
@@ -345,7 +357,7 @@ def build_chain(
     keep = find_daughter_closure(base, seeds)
 
     if prune_missing_data:
-        protected = material_nuclides | set(BREEDER_REACTION_MTS)
+        protected = material_nuclides | NEVER_PRUNED
         with_reactions = {
             name for name in keep if name in base and base[name].reactions
         }
@@ -409,7 +421,12 @@ def build_chain(
             "reactions instead of failing."
         ) from error
     if check_reactions:
-        check_reaction_data(cross_sections_file)
+        required_reactions = {
+            name: mt
+            for name, mt in BREEDER_REACTION_MTS.items()
+            if chain[name].reactions
+        }
+        check_reaction_data(cross_sections_file, required_reactions)
 
     chain.validate(strict=True)
     chain.export_to_xml(str(output_file))
@@ -463,7 +480,8 @@ def main() -> None:
         "--skip-reaction-check",
         action="store_true",
         help=(
-            "Do not require Li6 MT=105 and Li7 MT=205 in the neutron library"
+            "Do not require Li6 MT=105, Li7 MT=205 and He3 MT=103 in the "
+            "neutron library"
         ),
     )
     parser.add_argument(
