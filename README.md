@@ -101,6 +101,14 @@ that has neutron reactions before writing the output. It raises `RuntimeError`
 with the missing nuclide or data-file paths when the selected library is
 incomplete.
 
+It also checks that the neutron library actually contains the reactions the
+breeder paths depend on: Li-6 MT=105 `(n,t)` and Li-7 MT=205 `(n,Xt)`. If either
+is absent, OpenMC would tally a zero rate and the chain would silently produce
+no tritium, so `build_chain` raises `RuntimeError` instead. The check reads the
+HDF5 files directly (via `h5py`, installed with OpenMC). To bypass it, pass
+`check_reactions=False` in Python or `--skip-reaction-check` on the command
+line. The check is also available on its own as `check_reaction_data`.
+
 The equivalent command-line option is:
 
 ```bash

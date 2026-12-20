@@ -2,9 +2,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import h5py
+
 from openmc_fusion_chain_generator import (
     build_chain,
     check_neutron_data,
+    check_reaction_data,
     find_daughter_closure,
     read_material_nuclides,
 )
@@ -31,6 +34,30 @@ BASE_CHAIN = """<?xml version="1.0"?>
 """
 
 
+def write_neutron_file(path, nuclide, mts):
+    """Write a minimal OpenMC-style HDF5 neutron file with empty reactions."""
+
+    with h5py.File(path, "w") as handle:
+        reactions = handle.create_group(nuclide).create_group("reactions")
+        for mt in mts:
+            reactions.create_group(f"reaction_{mt:03d}")
+
+
+def write_breeder_library(root, li6_mts, li7_mts):
+    """Write Li6/Li7 data files plus a cross_sections.xml indexing them."""
+
+    write_neutron_file(root / "Li6.h5", "Li6", li6_mts)
+    write_neutron_file(root / "Li7.h5", "Li7", li7_mts)
+    cross_sections = root / "cross_sections.xml"
+    cross_sections.write_text(
+        '<cross_sections>'
+        '<library type="neutron" materials="Li6" path="Li6.h5"/>'
+        '<library type="neutron" materials="Li7" path="Li7.h5"/>'
+        '</cross_sections>\n'
+    )
+    return cross_sections
+
+
 class GeneratorTests(unittest.TestCase):
     def test_build_chain_and_validate_neutron_data(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -52,8 +79,9 @@ class GeneratorTests(unittest.TestCase):
             base.write_text(BASE_CHAIN)
 
             # The validator checks both the index and referenced file paths.
-            for name in ("Li6", "Li7", "Be9"):
-                (root / f"{name}.h5").touch()
+            write_neutron_file(root / "Li6.h5", "Li6", [105])
+            write_neutron_file(root / "Li7.h5", "Li7", [205])
+            write_neutron_file(root / "Be9.h5", "Be9", [])
             cross_sections.write_text(
                 """<cross_sections>
   <library type="neutron" materials="Li6" path="Li6.h5"/>
@@ -98,8 +126,8 @@ class GeneratorTests(unittest.TestCase):
                 '</material></materials>\n'
             )
             base.write_text(BASE_CHAIN)
-            (root / "Li6.h5").touch()
-            (root / "Li7.h5").touch()
+            write_neutron_file(root / "Li6.h5", "Li6", [105])
+            write_neutron_file(root / "Li7.h5", "Li7", [205])
             cross_sections.write_text(
                 '<cross_sections>'
                 '<library type="neutron" materials="Li6" path="Li6.h5"/>'
@@ -229,6 +257,61 @@ class GeneratorTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "required.*Li6"):
                 build_chain(base, materials, cross_sections, root / "out.xml")
+
+    def test_reaction_check_passes_with_breeder_reactions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cross_sections = write_breeder_library(Path(directory), [105], [205])
+
+            check_reaction_data(cross_sections)
+
+    def test_reaction_check_fails_without_li7_mt205(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cross_sections = write_breeder_library(Path(directory), [105], [16])
+
+            with self.assertRaisesRegex(RuntimeError, "Li7.*205"):
+                check_reaction_data(cross_sections)
+
+    def test_reaction_check_fails_without_li6_mt105(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cross_sections = write_breeder_library(Path(directory), [], [205])
+
+            with self.assertRaisesRegex(RuntimeError, "Li6.*105"):
+                check_reaction_data(cross_sections)
+
+    def test_reaction_check_fails_for_non_hdf5_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cross_sections = write_breeder_library(root, [105], [205])
+            (root / "Li6.h5").write_text("not an hdf5 file")
+
+            with self.assertRaisesRegex(RuntimeError, "Li6.*HDF5"):
+                check_reaction_data(cross_sections)
+
+    def test_build_chain_fails_when_library_lacks_mt205(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = root / "materials.xml"
+            base = root / "base_chain.xml"
+            materials.write_text(
+                '<materials><material id="1">'
+                '<nuclide name="Li6" ao="0.5"/>'
+                '<nuclide name="Li7" ao="0.5"/>'
+                '</material></materials>\n'
+            )
+            base.write_text(BASE_CHAIN)
+            cross_sections = write_breeder_library(root, [105], [])
+
+            with self.assertRaisesRegex(RuntimeError, "Li7.*205"):
+                build_chain(base, materials, cross_sections, root / "out.xml")
+
+            # The check can be skipped explicitly.
+            build_chain(
+                base,
+                materials,
+                cross_sections,
+                root / "out.xml",
+                check_reactions=False,
+            )
 
 
 if __name__ == "__main__":
