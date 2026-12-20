@@ -233,8 +233,11 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(__file__).with_name("chain_fusion_breeder.xml"),
-        help="Output depletion chain XML",
+        default=Path("chain_fusion_breeder.xml"),
+        help=(
+            "Output depletion chain XML "
+            "(default: chain_fusion_breeder.xml in the current directory)"
+        ),
     )
     parser.add_argument(
         "--include-all-nuclides",
