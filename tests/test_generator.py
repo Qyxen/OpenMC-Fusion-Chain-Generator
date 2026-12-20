@@ -1,6 +1,12 @@
+import contextlib
+import io
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import h5py
 
@@ -10,9 +16,11 @@ from openmc_fusion_chain_generator import (
     check_reaction_data,
     find_daughter_closure,
     find_nuclides_without_data,
+    main,
     read_material_nuclides,
 )
 from openmc.deplete import Chain
+from openmc.deplete.chain import REACTIONS
 
 
 BASE_CHAIN = """<?xml version="1.0"?>
@@ -475,6 +483,249 @@ class GeneratorTests(unittest.TestCase):
                 find_nuclides_without_data({"Li6", "Tl205"}, cross_sections),
                 {"Tl205"},
             )
+
+
+def write_basic_case(root):
+    """Write materials, base chain and library for a minimal valid build."""
+
+    materials = root / "materials.xml"
+    base = root / "base_chain.xml"
+    materials.write_text(
+        '<materials><material id="1">'
+        '<nuclide name="Li6" ao="1.0"/>'
+        '</material></materials>\n'
+    )
+    base.write_text(BASE_CHAIN)
+    cross_sections = write_breeder_library(root, [105], [205])
+    return base, materials, cross_sections
+
+
+def run_cli(*args):
+    """Run the CLI in-process; return (exit code, stdout, stderr)."""
+
+    argv = ["openmc-fusion-chain-generator", *(str(arg) for arg in args)]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = 0
+    with mock.patch.object(sys, "argv", argv), \
+            contextlib.redirect_stdout(stdout), \
+            contextlib.redirect_stderr(stderr):
+        try:
+            main()
+        except SystemExit as error:
+            code = error.code
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_cli_builds_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = write_basic_case(root)
+            output = root / "chain.xml"
+
+            code, out, _ = run_cli(
+                "--materials", materials,
+                "--base", base,
+                "--cross-sections", cross_sections,
+                "--output", output,
+            )
+
+            self.assertEqual(code, 0)
+            self.assertIn("Wrote", out)
+            self.assertIn("Li6", Chain.from_xml(str(output)))
+
+    def test_default_output_is_in_current_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = write_basic_case(root)
+
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                code, _, _ = run_cli(
+                    "--materials", materials,
+                    "--base", base,
+                    "--cross-sections", cross_sections,
+                )
+            finally:
+                os.chdir(original)
+
+            self.assertEqual(code, 0)
+            self.assertTrue((root / "chain_fusion_breeder.xml").is_file())
+
+    def test_cross_sections_taken_from_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = write_basic_case(root)
+            output = root / "chain.xml"
+
+            with mock.patch.dict(
+                os.environ, {"OPENMC_CROSS_SECTIONS": str(cross_sections)}
+            ):
+                code, _, _ = run_cli(
+                    "--materials", materials,
+                    "--base", base,
+                    "--output", output,
+                )
+
+            self.assertEqual(code, 0)
+            self.assertTrue(output.is_file())
+
+    def test_missing_cross_sections_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, _ = write_basic_case(root)
+
+            with mock.patch.dict(os.environ):
+                os.environ.pop("OPENMC_CROSS_SECTIONS", None)
+                code, _, err = run_cli(
+                    "--materials", materials,
+                    "--base", base,
+                    "--output", root / "chain.xml",
+                )
+
+            self.assertEqual(code, 2)
+            self.assertIn("--cross-sections", err)
+
+    def test_missing_input_file_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, _, cross_sections = write_basic_case(root)
+
+            code, _, err = run_cli(
+                "--materials", root / "nope.xml",
+                "--base", base,
+                "--cross-sections", cross_sections,
+                "--output", root / "chain.xml",
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIn("does not exist", err)
+
+    def test_build_errors_become_cli_errors_and_flag_skips_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, _ = write_basic_case(root)
+            # Library without Li7 MT=205.
+            cross_sections = write_breeder_library(root, [105], [])
+            output = root / "chain.xml"
+            args = (
+                "--materials", materials,
+                "--base", base,
+                "--cross-sections", cross_sections,
+                "--output", output,
+            )
+
+            code, _, err = run_cli(*args)
+            self.assertEqual(code, 2)
+            self.assertRegex(err, "Li7.*205")
+            self.assertFalse(output.exists())
+
+            code, _, _ = run_cli(*args, "--skip-reaction-check")
+            self.assertEqual(code, 0)
+            self.assertTrue(output.is_file())
+
+    def test_prune_missing_data_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, _ = write_basic_case(root)
+            # Library without any He3 data.
+            cross_sections = write_breeder_library(
+                root, [105], [205], he3_mts=None
+            )
+            output = root / "chain.xml"
+            args = (
+                "--materials", materials,
+                "--base", base,
+                "--cross-sections", cross_sections,
+                "--output", output,
+            )
+
+            code, _, err = run_cli(*args)
+            self.assertEqual(code, 2)
+            self.assertIn("He3", err)
+
+            code, out, _ = run_cli(*args, "--prune-missing-data")
+            self.assertEqual(code, 0)
+            self.assertIn("Pruned", out)
+
+    def test_include_all_nuclides_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = write_basic_case(root)
+            output = root / "chain.xml"
+
+            code, _, _ = run_cli(
+                "--materials", materials,
+                "--base", base,
+                "--cross-sections", cross_sections,
+                "--output", output,
+                "--include-all-nuclides",
+            )
+
+            self.assertEqual(code, 0)
+            self.assertIn('name="Po209"', output.read_text())
+
+
+class RoundTripTests(unittest.TestCase):
+    def test_exported_chain_reloads_with_breeder_reactions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = write_basic_case(root)
+            output = root / "chain.xml"
+
+            build_chain(base, materials, cross_sections, output)
+            chain = Chain.from_xml(str(output))
+
+            li6 = {rx.type: rx for rx in chain["Li6"].reactions}
+            self.assertEqual(li6["(n,t)"].target, "He4")
+            self.assertAlmostEqual(li6["(n,t)"].Q, 4.783388e6)
+
+            li7 = {rx.type: rx for rx in chain["Li7"].reactions}
+            self.assertIsNone(li7["(n,Xt)"].target)
+
+            he3 = {rx.type: rx for rx in chain["He3"].reactions}
+            self.assertEqual(he3["(n,p)"].target, "H3")
+
+            self.assertEqual(
+                [(mode.type, mode.target) for mode in chain["H3"].decay_modes],
+                [("beta-", "He3")],
+            )
+            self.assertIn("(n,Xt)", chain.reactions)
+
+    def test_rebuilding_from_generated_chain_does_not_duplicate_reactions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, materials, cross_sections = write_basic_case(root)
+            first = root / "first.xml"
+            second = root / "second.xml"
+
+            build_chain(base, materials, cross_sections, first)
+            build_chain(first, materials, cross_sections, second)
+            chain = Chain.from_xml(str(second))
+
+            for name, reaction in (("Li6", "(n,t)"), ("Li7", "(n,Xt)"),
+                                   ("He3", "(n,p)")):
+                types = [rx.type for rx in chain[name].reactions]
+                self.assertEqual(types.count(reaction), 1, (name, types))
+
+    def test_custom_reaction_is_registered_on_import(self):
+        self.assertIn("(n,Xt)", REACTIONS)
+
+        # A fresh interpreter must register it merely by importing the package,
+        # as the README tells users to rely on.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import openmc_fusion_chain_generator;"
+                "from openmc.deplete.chain import REACTIONS;"
+                "assert '(n,Xt)' in REACTIONS",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
