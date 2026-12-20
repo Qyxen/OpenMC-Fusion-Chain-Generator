@@ -24,6 +24,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from openmc import Element
 from openmc.deplete import Chain
 from openmc.deplete.chain import REACTIONS, ReactionInfo
 
@@ -46,18 +47,89 @@ DEFAULT_KEEP = {
     "Li8",
 }
 
+# Nuclides that must exist in the base chain because build_chain attaches the
+# breeder reactions to them (Li6, Li7) or reports on them (H3).
+REQUIRED_BASE_NUCLIDES = ("Li6", "Li7", "H3")
 
-def read_material_nuclides(materials_file: Path) -> set[str]:
-    """Return all nuclide names appearing in an OpenMC materials XML file."""
 
-    root = ET.parse(materials_file).getroot()
+def _xml_value(element: ET.Element, key: str) -> str | None:
+    """Return an XML attribute, or the text of a child tag of the same name.
+
+    OpenMC accepts both ``<nuclide name="Li6"/>`` and
+    ``<nuclide><name>Li6</name></nuclide>``.
+    """
+
+    value = element.get(key)
+    if value is None:
+        child = element.find(key)
+        if child is not None and child.text:
+            value = child.text.strip()
+    return value or None
+
+
+def _expand_element(
+    xml_element: ET.Element, cross_sections_file: Path | None
+) -> set[str]:
+    """Expand an ``<element>`` entry into the nuclide names OpenMC would use."""
+
+    symbol = _xml_value(xml_element, "name")
+    if not symbol:
+        return set()
+
+    try:
+        kwargs = {}
+        enrichment = _xml_value(xml_element, "enrichment")
+        if enrichment is not None:
+            kwargs["enrichment"] = float(enrichment)
+        enrichment_target = _xml_value(xml_element, "enrichment_target")
+        if enrichment_target:
+            kwargs["enrichment_target"] = enrichment_target
+        enrichment_type = _xml_value(xml_element, "enrichment_type")
+        if enrichment_type:
+            kwargs["enrichment_type"] = enrichment_type
+        if cross_sections_file is not None:
+            kwargs["cross_sections"] = str(cross_sections_file)
+
+        expanded = Element(symbol).expand(1.0, "ao", **kwargs)
+    except (ValueError, KeyError, OSError) as error:
+        raise RuntimeError(
+            f"Could not expand element '{symbol}' into nuclides: {error}"
+        ) from error
+
+    return {item[0] for item in expanded}
+
+
+def read_material_nuclides(
+    materials_file: Path, cross_sections_file: Path | None = None
+) -> set[str]:
+    """Return all nuclide names used by an OpenMC materials XML file.
+
+    Both ``<nuclide>`` and ``<element>`` entries are handled. Elements are
+    expanded to their natural (or enriched) isotopes with OpenMC, restricted to
+    the nuclides present in ``cross_sections_file`` when it is given, exactly as
+    OpenMC does when it builds the model. A combined ``model.xml`` is also
+    accepted.
+    """
+
+    try:
+        root = ET.parse(materials_file).getroot()
+    except (ET.ParseError, OSError) as error:
+        raise RuntimeError(
+            f"Could not read materials file {materials_file}: {error}"
+        ) from error
+
     names = {
-        element.get("name")
-        for element in root.iter("nuclide")
-        if element.get("name")
+        name
+        for name in (_xml_value(element, "name") for element in root.iter("nuclide"))
+        if name
     }
+    for element in root.iter("element"):
+        names |= _expand_element(element, cross_sections_file)
+
     if not names:
-        raise RuntimeError(f"No <nuclide name=...> entries found in {materials_file}")
+        raise RuntimeError(
+            f"No <nuclide> or <element> entries found in {materials_file}"
+        )
     return names
 
 
@@ -157,8 +229,19 @@ def build_chain(
     retained, regardless of which nuclides appear in ``materials.xml``.
     """
 
-    material_nuclides = read_material_nuclides(materials_file)
+    material_nuclides = read_material_nuclides(materials_file, cross_sections_file)
     base = Chain.from_xml(str(base_file))
+
+    # The breeder reactions are attached to Li6/Li7, so fail with a clear
+    # message rather than a bare KeyError if the base chain lacks them.
+    missing_required = [
+        name for name in REQUIRED_BASE_NUCLIDES if name not in base
+    ]
+    if missing_required:
+        raise RuntimeError(
+            f"Base chain {base_file} lacks nuclides required for the lithium "
+            "breeder reactions: " + ", ".join(missing_required)
+        )
 
     # Add the fusion-breeder reactions before computing the closure so their
     # products, especially H-3, are included automatically.
@@ -175,10 +258,17 @@ def build_chain(
 
     missing = sorted(name for name in keep if name not in base)
     if missing:
-        raise RuntimeError(
-            "The following requested nuclides are absent from the base chain: "
-            + ", ".join(missing)
+        from_materials = sorted(set(missing) & material_nuclides)
+        message = (
+            f"The following requested nuclides are absent from the base chain "
+            f"{base_file}: " + ", ".join(missing)
         )
+        if from_materials:
+            message += (
+                "\nOf these, listed in the materials file: "
+                + ", ".join(from_materials)
+            )
+        raise RuntimeError(message)
 
     # Every target and daughter is in keep, so copy the paths unchanged.
     # This preserves the complete depletion/activation inventory.
