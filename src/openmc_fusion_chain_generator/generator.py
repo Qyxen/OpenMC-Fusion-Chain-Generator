@@ -170,10 +170,16 @@ def check_neutron_data(
     material_nuclides: set[str], cross_sections_file: Path,
     required_nuclides: set[str] | None = None,
 ) -> None:
-    """Fail if required nuclides lack indexed neutron library files."""
+    """Fail if required nuclides lack indexed neutron library files.
+
+    ``required_nuclides`` defaults to ``None``, meaning check
+    ``material_nuclides``. An explicit empty set means nothing is required.
+    """
 
     neutron_library = read_neutron_library(cross_sections_file)
-    names_to_check = required_nuclides or material_nuclides
+    names_to_check = (
+        material_nuclides if required_nuclides is None else required_nuclides
+    )
     missing = sorted(name for name in names_to_check if name not in neutron_library)
     missing_files = sorted({
         str(neutron_library[name])

@@ -201,6 +201,18 @@ class GeneratorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Li6.h5"):
                 check_neutron_data({"Li6"}, cross_sections)
 
+    def test_empty_required_set_checks_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cross_sections = Path(directory) / "cross_sections.xml"
+            cross_sections.write_text("<cross_sections></cross_sections>")
+
+            # An explicit empty set means nothing is required; it must not
+            # fall back to checking the material nuclides.
+            check_neutron_data({"Li6"}, cross_sections, required_nuclides=set())
+
+            with self.assertRaisesRegex(RuntimeError, "Li6"):
+                check_neutron_data({"Li6"}, cross_sections, required_nuclides=None)
+
     def test_read_material_nuclides_expands_elements(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
