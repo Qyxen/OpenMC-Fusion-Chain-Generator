@@ -11,7 +11,9 @@ The generated chain includes:
 - Li-7 MT=205 `(n,Xt)` tritium production
 - H-3 beta-minus decay to He-3
 - All nuclides found in the supplied materials file and their complete
-  decay/reaction daughter closure
+  decay/reaction daughter closure. Both `<nuclide>` and `<element>` entries
+  are supported; elements are expanded to their natural (or enriched)
+  isotopes using the selected `cross_sections.xml`, as OpenMC does.
 
 ## Requirements
 

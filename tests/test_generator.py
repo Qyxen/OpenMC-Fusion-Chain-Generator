@@ -170,6 +170,66 @@ class GeneratorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Li6.h5"):
                 check_neutron_data({"Li6"}, cross_sections)
 
+    def test_read_material_nuclides_expands_elements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = root / "materials.xml"
+            cross_sections = root / "cross_sections.xml"
+            materials.write_text(
+                '<materials><material id="1">'
+                '<nuclide name="Be9" ao="0.5"/>'
+                '<element name="Li" ao="0.5"/>'
+                '</material></materials>\n'
+            )
+            for name in ("Li6", "Li7", "Be9"):
+                (root / f"{name}.h5").touch()
+            cross_sections.write_text(
+                '<cross_sections>'
+                '<library type="neutron" materials="Li6" path="Li6.h5"/>'
+                '<library type="neutron" materials="Li7" path="Li7.h5"/>'
+                '<library type="neutron" materials="Be9" path="Be9.h5"/>'
+                '</cross_sections>\n'
+            )
+
+            self.assertEqual(
+                read_material_nuclides(materials, cross_sections),
+                {"Be9", "Li6", "Li7"},
+            )
+
+    def test_unparseable_materials_file_raises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            materials = Path(directory) / "materials.xml"
+            materials.write_text("<materials")
+
+            with self.assertRaisesRegex(RuntimeError, "Could not read"):
+                read_material_nuclides(materials)
+
+    def test_base_chain_without_lithium_raises_clear_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = root / "materials.xml"
+            cross_sections = root / "cross_sections.xml"
+            base = root / "base_chain.xml"
+
+            materials.write_text(
+                '<materials><material id="1">'
+                '<nuclide name="Be9" ao="1.0"/>'
+                '</material></materials>\n'
+            )
+            base.write_text(
+                BASE_CHAIN.replace(
+                    '  <nuclide name="Li6" reactions="0"/>\n', ""
+                )
+            )
+            (root / "Be9.h5").touch()
+            cross_sections.write_text(
+                '<cross_sections><library type="neutron" '
+                'materials="Be9" path="Be9.h5"/></cross_sections>'
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "required.*Li6"):
+                build_chain(base, materials, cross_sections, root / "out.xml")
+
 
 if __name__ == "__main__":
     unittest.main()
